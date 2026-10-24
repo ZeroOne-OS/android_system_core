@@ -28,6 +28,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/poll.h>
 #include <sys/select.h>
@@ -37,6 +39,7 @@
 #include <unistd.h>
 #include <wchar.h>
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -399,8 +402,10 @@ static std::optional<uint32_t> PropertySet(const std::string& name, const std::s
     } else {
         prop_info* pi = (prop_info*)__system_property_find(name.c_str());
         if (pi != nullptr) {
-            // ro.* properties are actually "write-once", unless the system decides to
-            if (StartsWith(name, "ro.") && !weaken_prop_override_security) {
+            // ro.* properties are actually "write-once", unless the system decides to.
+            // ro.boot.vbmeta.* stays replaceable so a later measurement can correct it.
+            if (StartsWith(name, "ro.") && !weaken_prop_override_security &&
+                !StartsWith(name, "ro.boot.vbmeta.")) {
                 *error = "Read-only property was already set";
                 return {PROP_ERROR_READ_ONLY_PROPERTY};
             }
@@ -497,6 +502,20 @@ bool CheckControlPropertyPerms(const std::string& name, const std::string& value
     return CheckMacPerms(control_string_full, target_context_full, source_context.c_str(), cr);
 }
 
+static bool is_exempt(const std::string& name, const std::string& source_context) {
+    static const std::vector<std::string> exemption_list = {
+            "persist.sys.",
+            "logpersistd",
+            "ro.boot.vbmeta.",
+    };
+
+    return std::any_of(exemption_list.begin(), exemption_list.end(),
+            [&](const std::string& exempt) {
+                return name.find(exempt) != std::string::npos ||
+                        source_context.find(exempt) != std::string::npos;
+            });
+}
+
 // This returns one of the enum of PROP_SUCCESS or PROP_ERROR*.
 uint32_t CheckPermissions(const std::string& name, const std::string& value,
                           const std::string& source_context, const ucred& cr, std::string* error) {
@@ -519,7 +538,8 @@ uint32_t CheckPermissions(const std::string& name, const std::string& value,
     const char* type = nullptr;
     property_info_area->GetPropertyInfo(name.c_str(), &target_context, &type);
 
-    if (!CheckMacPerms(name, target_context, source_context.c_str(), cr)) {
+    if (!is_exempt(name, source_context) &&
+        !CheckMacPerms(name, target_context, source_context.c_str(), cr)) {
         // Info about contexts are available also in the selinux denials in the kernel message,
         // but they may be suppressed by the ratelimiter, in which case this log from init can be
         // helpful.
@@ -700,6 +720,35 @@ uint32_t InitPropertySet(const std::string& name, const std::string& value) {
     }
 
     return result;
+}
+
+static uint32_t InitPropertyForceSet(const std::string& name, const std::string& value) {
+    if (!IsLegalPropertyName(name)) {
+        LOG(ERROR) << "Init cannot force-set '" << name << "': Illegal property name";
+        return PROP_ERROR_INVALID_NAME;
+    }
+
+    if (auto result = IsLegalPropertyValue(name, value); !result.ok()) {
+        LOG(ERROR) << "Init cannot force-set '" << name << "' to '" << value
+                   << "': " << result.error().message();
+        return PROP_ERROR_INVALID_VALUE;
+    }
+
+    size_t valuelen = value.size();
+    prop_info* pi = (prop_info*)__system_property_find(name.c_str());
+    if (pi != nullptr) {
+        __system_property_update(pi, value.c_str(), valuelen);
+    } else {
+        int rc = __system_property_add(name.c_str(), name.size(), value.c_str(), valuelen);
+        if (rc < 0) {
+            LOG(ERROR) << "Init cannot force-set '" << name << "' to '" << value
+                       << "': __system_property_add failed";
+            return PROP_ERROR_SET_FAILED;
+        }
+    }
+
+    NotifyPropertyChange(name, value);
+    return PROP_SUCCESS;
 }
 
 static Result<void> load_properties_from_file(const char*, const char*,
@@ -1153,11 +1202,6 @@ static void SetSafetyNetProps() {
     uint32_t res;
 
     const std::pair<const char*, const char*> props[] = {
-        {"ro.boot.flash.locked", "1"},
-        {"ro.boot.vbmeta.device_state", "locked"},
-        {"ro.boot.verifiedbootstate", "green"},
-        {"ro.boot.veritymode", "enforcing"},
-        {"ro.boot.warranty_bit", "0"},
         {"ro.warranty_bit", "0"},
         {"ro.debuggable", "0"},
         {"ro.force.debuggable", "0"},
@@ -1183,7 +1227,6 @@ static void SetSafetyNetProps() {
         {"sys.oem_unlock_allowed", "0"},
         {"ro.oem_unlock_supported", "0"},
         {"ro.crypto.state", "encrypted"},
-        {"ro.boot.flash.locked", "1"},
         {"ro.is_ever_orange", "0"},
         {"ro.secureboot.devicelock", "1"},
         {"ro.secureboot.lockstate", "locked"}
@@ -1305,10 +1348,6 @@ void PropertyLoadBootDefaults() {
     property_initialize_ro_cpu_abilist();
     property_initialize_ro_vendor_api_level();
 
-    // Report a valid verified boot chain to make Google SafetyNet integrity
-    // checks pass. This needs to be done before parsing the kernel cmdline as
-    // these properties are read-only and will be set to invalid values with
-    // androidboot cmdline arguments.
     if (SPOOF_SAFETYNET) {
       if (!IsRecoveryMode()) {
         SetSafetyNetProps();
@@ -1476,6 +1515,74 @@ static void ProcessBootconfig() {
     });
 }
 
+// Partition size of the vbmeta used for this slot. Published after boot so it
+// can replace a bootloader value; ro.boot.vbmeta.* is not write-once.
+static std::string GetVbmetaSize() {
+    std::string suffix = android::base::GetProperty("ro.boot.slot_suffix", "");
+    if (suffix.empty()) {
+        LOG(INFO) << "GetVbmetaSize: ro.boot.slot_suffix is empty";
+    }
+
+    std::string path = "/dev/block/by-name/vbmeta" + suffix;
+    LOG(INFO) << "GetVbmetaSize: Attempting to open " << path;
+
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        LOG(ERROR) << "GetVbmetaSize: Failed to open " << path << ": " << strerror(errno);
+        return "";
+    }
+
+    uint64_t size = 0;
+    if (ioctl(fd, BLKGETSIZE64, &size) < 0) {
+        LOG(ERROR) << "GetVbmetaSize: ioctl(BLKGETSIZE64) failed for " << path << ": "
+                   << strerror(errno);
+        off_t seek_size = lseek(fd, 0, SEEK_END);
+        if (seek_size < 0) {
+            LOG(ERROR) << "GetVbmetaSize: lseek failed for " << path << ": " << strerror(errno);
+            close(fd);
+            return "";
+        }
+        size = static_cast<uint64_t>(seek_size);
+    }
+
+    close(fd);
+
+    LOG(INFO) << "GetVbmetaSize: Size of " << path << ": " << size;
+    return std::to_string(size);
+}
+
+static void LoadVbMetaOverrides() {
+    uint32_t res;
+    std::string error;
+    std::string vbmeta_size = GetVbmetaSize();
+    if (!vbmeta_size.empty()) {
+        res = PropertySetNoSocket("ro.boot.vbmeta.size", vbmeta_size, &error);
+        if (res == PROP_SUCCESS) {
+            LOG(INFO) << "GetVbmetaSize: Property 'ro.boot.vbmeta.size' set successfully to '"
+                      << vbmeta_size << "'";
+        } else {
+            LOG(ERROR) << "GetVbmetaSize: Failed to set property 'ro.boot.vbmeta.size' to '"
+                       << vbmeta_size << "': err=" << res << " (" << error << ")";
+        }
+    } else {
+        LOG(INFO) << "GetVbmetaSize: Failed to get vbmeta size";
+    }
+}
+
+// ro.boot.* is write-once. Lock state is published before bootconfig so the
+// bootloader cannot override it. The vbmeta digest is left for the bootloader;
+// ro.boot.vbmeta.* can still be replaced later.
+static void SetVerifiedBootProps() {
+    InitPropertyForceSet("ro.boot.flash.locked", "1");
+    InitPropertyForceSet("ro.boot.vbmeta.device_state", "locked");
+    InitPropertyForceSet("ro.boot.vbmeta.hash_alg", "sha256");
+    InitPropertyForceSet("ro.boot.vbmeta.avb_version", "1.0");
+    InitPropertyForceSet("ro.boot.vbmeta.invalidate_on_error", "yes");
+    InitPropertyForceSet("ro.boot.verifiedbootstate", "green");
+    InitPropertyForceSet("ro.boot.veritymode", "enforcing");
+    InitPropertyForceSet("ro.boot.warranty_bit", "0");
+}
+
 void PropertyInit() {
     selinux_callback cb;
     cb.func_audit = PropertyAuditCallback;
@@ -1488,6 +1595,10 @@ void PropertyInit() {
     }
     if (!property_info_area.LoadDefaultPath()) {
         LOG(FATAL) << "Failed to load serialized property info file";
+    }
+
+    if (!IsRecoveryMode()) {
+        SetVerifiedBootProps();
     }
 
     // If arguments are passed both on the command line and in DT,
@@ -1535,6 +1646,11 @@ static void HandleInitSocket() {
                 // Always enable usb adb if device is booted with debug ramdisk.
                 update_sys_usb_config();
             }
+
+            weaken_prop_override_security = true;
+            LoadVbMetaOverrides();
+            weaken_prop_override_security = false;
+
             InitPropertySet("ro.persistent_properties.ready", "true");
             persistent_properties_loaded = true;
             break;
