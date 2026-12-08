@@ -1197,41 +1197,53 @@ static void property_initialize_ro_vendor_api_level() {
     }
 }
 
+static constexpr std::pair<const char*, const char*> kSafetyNetProps[] = {
+    {"ro.warranty_bit", "0"},
+    {"ro.debuggable", "0"},
+    {"ro.force.debuggable", "0"},
+    {"ro.adb.secure", "1"},
+    {"ro.secure", "1"},
+    {"ro.bootimage.build.type", "user"},
+    {"ro.build.type", "user"},
+    {"ro.build.keys", "release-keys"},
+    {"ro.build.tags", "release-keys"},
+    {"ro.system.build.tags", "release-keys"},
+    {"ro.product.build.type", "user"},
+    {"ro.system_dlkm.build.type", "user"},
+    {"ro.odm.build.type", "user"},
+    {"ro.system.build.type", "user"},
+    {"ro.system_ext.build.type", "user"},
+    {"ro.vendor.build.type", "user"},
+    {"ro.vendor_dlkm.build.type", "user"},
+    {"ro.vendor.boot.warranty_bit", "0"},
+    {"ro.vendor.warranty_bit", "0"},
+    {"vendor.boot.vbmeta.device_state", "locked"},
+    {"vendor.boot.verifiedbootstate", "green"},
+    {"oplusboot.verifiedbootstate", "green"},
+    {"ro.oem_unlock_supported", "0"},
+    {"ro.crypto.state", "encrypted"},
+    {"ro.is_ever_orange", "0"},
+    {"ro.secureboot.devicelock", "1"},
+    {"ro.secureboot.lockstate", "locked"},
+};
+
+static void ApplySafetyNetPropsToMap(std::map<std::string, std::string>* properties) {
+    for (const auto& [name, value] : kSafetyNetProps) {
+        auto it = properties->find(name);
+        if (it != properties->end()) {
+            it->second = value;
+        }
+    }
+}
+
 static void SetSafetyNetProps() {
     std::string error;
     uint32_t res;
 
-    const std::pair<const char*, const char*> props[] = {
-        {"ro.warranty_bit", "0"},
-        {"ro.debuggable", "0"},
-        {"ro.force.debuggable", "0"},
-        {"ro.adb.secure", "1"},
-        {"ro.secure", "1"},
-        {"ro.bootimage.build.type", "user"},
-        {"ro.build.type", "user"},
-        {"ro.build.keys", "release-keys"},
-        {"ro.build.tags", "release-keys"},
-        {"ro.system.build.tags", "release-keys"},
-        {"ro.product.build.type", "user"},
-        {"ro.system_dlkm.build.type", "user"},
-        {"ro.odm.build.type", "user"},
-        {"ro.system.build.type", "user"},
-        {"ro.system_ext.build.type", "user"},
-        {"ro.vendor.build.type", "user"},
-        {"ro.vendor_dlkm.build.type", "user"},
-        {"ro.vendor.boot.warranty_bit", "0"},
-        {"ro.vendor.warranty_bit", "0"},
-        {"vendor.boot.vbmeta.device_state", "locked"},
-        {"vendor.boot.verifiedbootstate", "green"},
-        {"oplusboot.verifiedbootstate", "green"},
-        {"ro.oem_unlock_supported", "0"},
-        {"ro.crypto.state", "encrypted"},
-        {"ro.is_ever_orange", "0"},
-        {"ro.secureboot.devicelock", "1"},
-        {"ro.secureboot.lockstate", "locked"}
-    };
-
-    for (const auto& [name, value] : props) {
+    for (const auto& [name, value] : kSafetyNetProps) {
+        if (GetProperty(name, "") == value) {
+            continue;
+        }
         res = PropertySetNoSocket(name, value, &error);
         if (res == PROP_SUCCESS) {
             LOG(INFO) << "Property '" << name << "' set successfully to '" << value << "'";
@@ -1328,6 +1340,9 @@ void PropertyLoadBootDefaults() {
     }
 
     initialize_microdroid_properties(&properties);
+    if (SPOOF_SAFETYNET && !IsRecoveryMode()) {
+        ApplySafetyNetPropsToMap(&properties);
+    }
     for (const auto& [name, value] : properties) {
         std::string error;
         if (PropertySetNoSocket(name, value, &error) != PROP_SUCCESS) {
@@ -1555,6 +1570,9 @@ static void LoadVbMetaOverrides() {
     std::string error;
     std::string vbmeta_size = GetVbmetaSize();
     if (!vbmeta_size.empty()) {
+        if (GetProperty("ro.boot.vbmeta.size", "") == vbmeta_size) {
+            return;
+        }
         res = PropertySetNoSocket("ro.boot.vbmeta.size", vbmeta_size, &error);
         if (res == PROP_SUCCESS) {
             LOG(INFO) << "GetVbmetaSize: Property 'ro.boot.vbmeta.size' set successfully to '"
